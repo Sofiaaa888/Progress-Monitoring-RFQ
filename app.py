@@ -52,6 +52,13 @@ GROUP_LABELS = {
     "Management": "Management",
     "Admin": "Admin",
 }
+# Alamat email grup (distribution list dari IT). Boleh lebih dari satu, pisahkan dengan koma.
+GROUP_EMAIL_ENV = {
+    "Marketing": "GROUP_EMAIL_MARKETING",
+    "Engineer": "GROUP_EMAIL_ENGINEERING",
+    "Purchasing": "GROUP_EMAIL_PURCHASING",
+    "Management": "GROUP_EMAIL_MANAGEMENT",
+}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 
@@ -118,8 +125,21 @@ def flash(message, category="message"):
     return _orig_flash(message, category)
 
 
+def get_group_email_addresses(division):
+    """Alamat email grup dari .env (mis. GROUP_EMAIL_MARKETING=marketing@perusahaan.com)."""
+    key = GROUP_EMAIL_ENV.get(division)
+    raw = os.getenv(key, "") if key else ""
+    return [a.strip() for a in raw.split(",") if a.strip()]
+
+
 def get_group_member_emails(division):
-    """Email semua user yang register di grup (divisi) tersebut."""
+    """Tujuan notifikasi untuk satu grup.
+    Jika alamat grup diisi di .env, notifikasi dikirim ke alamat grup itu saja
+    (semua anggota grup menerima lewat distribution list dari IT).
+    Jika belum diisi, fallback ke email tiap user yang terdaftar di grup tersebut."""
+    group_addresses = get_group_email_addresses(division)
+    if group_addresses:
+        return group_addresses
     db = get_db()
     rows = db.execute(
         "SELECT email FROM users WHERE divisi=? AND COALESCE(email,'') <> ''",
@@ -144,7 +164,7 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
         _set_email_error("EMAIL_NOTIFICATIONS_ENABLED bernilai false di .env.")
         return False
     actor_group = session.get("divisi") if has_request_context() else None
-    account = get_smtp_account(actor_group)
+    account = get_smtp_account(None)  # pengirim selalu akun sistem
     if not account["host"] or not account["from"]:
         _set_email_error(f"SMTP untuk {account['label']} belum lengkap (host atau alamat pengirim kosong) di .env.")
         return False
@@ -160,16 +180,17 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
     if not recipients:
         _set_email_error(
             f"belum ada anggota grup {', '.join(empty_groups) or 'tujuan'} yang emailnya terisi "
-            "(user harus register atau mengisi email di halaman Profil)."
+            "(isi GROUP_EMAIL_* di .env, atau minta Admin menambahkan user di grup tersebut)."
         )
         return False
     cc = []
     if NOTIFY_MANAGEMENT_CC and actor_group != "Management":
         taken = [r.lower() for r in recipients]
         cc = [a for a in get_group_member_emails("Management") if a.lower() not in taken]
+    # Tulisan "From" di email hanya nama grup pengirim (mis. "Engineering"); alamat aslinya akun sistem.
     sender_name = (
-        f"{GROUP_LABELS.get(actor_group, actor_group)} - Monitoring Progress RFQ"
-        if actor_group else "Monitoring Progress RFQ"
+        GROUP_LABELS.get(actor_group, actor_group)
+        if actor_group in DIVISION_ENV_PREFIX else "Monitoring Progress RFQ"
     )
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -1257,6 +1278,11 @@ def login():
             "SELECT * FROM users WHERE username=?",
             (username,),
         ).fetchone()
+        if not user and "@" in username:  # login dengan email masing-masing
+            user = db.execute(
+                "SELECT * FROM users WHERE LOWER(email)=LOWER(?)",
+                (username,),
+            ).fetchone()
         if user and verify_password(user["password"], password):
             if not user["password"].startswith(("scrypt:", "pbkdf2:")):
                 db.execute("UPDATE users SET password=? WHERE id=?",
@@ -1285,7 +1311,7 @@ def validate_user_form(db, username, email, divisi, password, user_id=None, pass
     if divisi not in ROLES:
         return "Pilih role / grup user yang valid."
     if divisi != ADMIN_ROLE and not email:
-        return "Email wajib diisi untuk user grup (dipakai untuk notifikasi)."
+        return "Email wajib diisi untuk user grup (dipakai untuk login)."
     if email and not EMAIL_RE.match(email):
         return "Format email tidak valid."
     if password_required or password:
