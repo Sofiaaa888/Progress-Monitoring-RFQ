@@ -154,10 +154,10 @@ def get_group_member_emails(division):
 
 
 def send_email_notification(subject, body, recipient_divisions, attachment_path=None):
-    """Kirim email ke seluruh anggota grup tujuan.
-    Email keluar dari akun grup si pengirim (mis. user Marketing -> akun
-    Marketing), sehingga penerima melihatnya sebagai email dari grup itu.
-    Akun sistem menjadi penjembatan/cadangan: dipakai jika akun grup belum diisi."""
+    """Kirim email notifikasi ke grup tujuan.
+    Pengirim selalu satu akun sistem (SMTP_*); tulisan "From" memakai nama grup si pengirim
+    (mis. "Engineering"). Penerima = alamat grup dari IT (GROUP_EMAIL_* di .env); bila kosong,
+    fallback ke email semua user yang terdaftar di grup tersebut."""
     if has_request_context():
         g.email_error = ""
     if not EMAIL_NOTIFICATIONS_ENABLED:
@@ -770,8 +770,9 @@ def migrate(db):
     for table, col, coltype in extra_columns:
         try:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
-        except Error:
-            pass
+        except Error as exc:
+            if getattr(exc, "errno", None) != 1060:  # 1060 = kolom sudah ada (normal)
+                print(f"[DB] GAGAL menambah kolom {table}.{col}: {exc}")
     if review_saved_is_new:
         try:
             db.execute("""UPDATE parts SET review_saved=1
@@ -3197,12 +3198,3 @@ def reason(kind):
 
     return render_template("reason.html", kind=kind, title=title, items=items, year=year)
 
-
-if __name__ == "__main__":
-    with app.app_context():
-        init_db()
-    app.run(
-        debug=os.getenv("FLASK_DEBUG", "0") == "1",
-        host=os.getenv("FLASK_HOST", "127.0.0.1"),
-        port=int(os.getenv("PORT", "5000")),
-    )
