@@ -39,6 +39,7 @@ SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
 SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() == "true"
 EMAIL_NOTIFICATIONS_ENABLED = os.getenv("EMAIL_NOTIFICATIONS_ENABLED", "true").lower() == "true"
 NOTIFY_MANAGEMENT_CC = os.getenv("NOTIFY_MANAGEMENT_CC", "true").lower() == "true"
+NOTIFY_SENDER_GROUP_CC = os.getenv("NOTIFY_SENDER_GROUP_CC", "true").lower() == "true"
 DIVISION_ENV_PREFIX = {
     "Marketing": "MARKETING",
     "Engineer": "ENGINEERING",
@@ -52,7 +53,6 @@ GROUP_LABELS = {
     "Management": "Management",
     "Admin": "Admin",
 }
-# Alamat email grup (distribution list dari IT). Boleh lebih dari satu, pisahkan dengan koma.
 GROUP_EMAIL_ENV = {
     "Marketing": "GROUP_EMAIL_MARKETING",
     "Engineer": "GROUP_EMAIL_ENGINEERING",
@@ -157,14 +157,16 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
     """Kirim email notifikasi ke grup tujuan.
     Pengirim selalu satu akun sistem (SMTP_*); tulisan "From" memakai nama grup si pengirim
     (mis. "Engineering"). Penerima = alamat grup dari IT (GROUP_EMAIL_* di .env); bila kosong,
-    fallback ke email semua user yang terdaftar di grup tersebut."""
+    fallback ke email semua user yang terdaftar di grup tersebut.
+    CC otomatis: (1) seluruh anggota grup si pengirim (NOTIFY_SENDER_GROUP_CC) dan
+    (2) Management (NOTIFY_MANAGEMENT_CC). Alamat yang sudah ada di To tidak diulang."""
     if has_request_context():
         g.email_error = ""
     if not EMAIL_NOTIFICATIONS_ENABLED:
         _set_email_error("EMAIL_NOTIFICATIONS_ENABLED bernilai false di .env.")
         return False
     actor_group = session.get("divisi") if has_request_context() else None
-    account = get_smtp_account(None)  # pengirim selalu akun sistem
+    account = get_smtp_account(None)  
     if not account["host"] or not account["from"]:
         _set_email_error(f"SMTP untuk {account['label']} belum lengkap (host atau alamat pengirim kosong) di .env.")
         return False
@@ -183,11 +185,19 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
             "(isi GROUP_EMAIL_* di .env, atau minta Admin menambahkan user di grup tersebut)."
         )
         return False
+    taken = [r.lower() for r in recipients]
     cc = []
-    if NOTIFY_MANAGEMENT_CC and actor_group != "Management":
-        taken = [r.lower() for r in recipients]
-        cc = [a for a in get_group_member_emails("Management") if a.lower() not in taken]
-    # Tulisan "From" di email hanya nama grup pengirim (mis. "Engineering"); alamat aslinya akun sistem.
+    cc_sources = []
+    if NOTIFY_SENDER_GROUP_CC and actor_group in GROUP_EMAIL_ENV:
+        cc_sources.append(actor_group)  
+    if NOTIFY_MANAGEMENT_CC and "Management" not in cc_sources:
+        cc_sources.append("Management")
+    for division in cc_sources:
+        for address in get_group_member_emails(division):
+            if address.lower() not in taken:
+                cc.append(address)
+                taken.append(address.lower())
+
     sender_name = (
         GROUP_LABELS.get(actor_group, actor_group)
         if actor_group in DIVISION_ENV_PREFIX else "Monitoring Progress RFQ"
@@ -3198,3 +3208,27 @@ def reason(kind):
 
     return render_template("reason.html", kind=kind, title=title, items=items, year=year)
 
+
+def run_startup_migrations():
+    """Buat tabel & tambah kolom baru otomatis setiap aplikasi start (juga di production
+    yang memakai gunicorn/waitress/WSGI, bukan hanya `python app.py`).
+    Matikan dengan AUTO_MIGRATE=0 di .env bila migrasi dijalankan lewat migrate.py."""
+    if os.getenv("AUTO_MIGRATE", "1") != "1":
+        return
+    try:
+        with app.app_context():
+            init_db()
+        print("[DB] Migrasi otomatis selesai.")
+    except Exception as exc:
+        print(f"[DB] Migrasi otomatis gagal: {exc}")
+
+
+run_startup_migrations()
+
+
+if __name__ == "__main__":
+    app.run(
+        debug=os.getenv("FLASK_DEBUG", "0") == "1",
+        host=os.getenv("FLASK_HOST", "127.0.0.1"),
+        port=int(os.getenv("PORT", "5000")),
+    )
