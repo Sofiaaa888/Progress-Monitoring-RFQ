@@ -137,6 +137,7 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
     taken = [r.lower() for r in recipients]
     cc = []
     for address in cc_candidates:
+        
         if address.lower() not in taken:
             cc.append(address)
             taken.append(address.lower())
