@@ -39,13 +39,7 @@ SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
 SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() == "true"
 EMAIL_NOTIFICATIONS_ENABLED = os.getenv("EMAIL_NOTIFICATIONS_ENABLED", "true").lower() == "true"
 NOTIFY_MANAGEMENT_CC = os.getenv("NOTIFY_MANAGEMENT_CC", "true").lower() == "true"
-NOTIFY_SENDER_GROUP_CC = os.getenv("NOTIFY_SENDER_GROUP_CC", "true").lower() == "true"
-DIVISION_ENV_PREFIX = {
-    "Marketing": "MARKETING",
-    "Engineer": "ENGINEERING",
-    "Purchasing": "PURCHASING",
-    "Management": "MANAGEMENT",
-}
+ENGINEERING_CC_EMAIL = "engineering.sanoh@group.com"
 GROUP_LABELS = {
     "Marketing": "Marketing",
     "Engineer": "Engineering",
@@ -53,43 +47,7 @@ GROUP_LABELS = {
     "Management": "Management",
     "Admin": "Admin",
 }
-GROUP_EMAIL_ENV = {
-    "Marketing": "GROUP_EMAIL_MARKETING",
-    "Engineer": "GROUP_EMAIL_ENGINEERING",
-    "Purchasing": "GROUP_EMAIL_PURCHASING",
-    "Management": "GROUP_EMAIL_MANAGEMENT",
-}
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-
-def _env_bool(value, default):
-    return default if value in (None, "") else str(value).lower() == "true"
-
-
-def get_smtp_account(division):
-    """Akun SMTP untuk mengirim atas nama grup `division`.
-    Jika akun grup belum lengkap (user/password/from), dipakai akun sistem.
-    Host/port/starttls yang kosong di akun grup mengikuti akun sistem."""
-    system = {
-        "host": SMTP_HOST, "port": SMTP_PORT, "starttls": SMTP_STARTTLS,
-        "user": SMTP_USER, "password": SMTP_PASSWORD, "from": SMTP_FROM,
-        "label": "akun sistem",
-    }
-    prefix = DIVISION_ENV_PREFIX.get(division)
-    if not prefix:
-        return system
-    user = os.getenv(f"{prefix}_SMTP_USER", "").strip()
-    password = os.getenv(f"{prefix}_SMTP_PASSWORD", "")
-    if not user or not password:
-        return system
-    return {
-        "host": os.getenv(f"{prefix}_SMTP_HOST", "").strip() or SMTP_HOST,
-        "port": int(os.getenv(f"{prefix}_SMTP_PORT", "").strip() or SMTP_PORT),
-        "starttls": _env_bool(os.getenv(f"{prefix}_SMTP_STARTTLS"), SMTP_STARTTLS),
-        "user": user, "password": password,
-        "from": os.getenv(f"{prefix}_SMTP_FROM", "").strip() or user,
-        "label": f"akun grup {division}",
-    }
 
 
 def _set_email_error(reason):
@@ -99,10 +57,10 @@ def _set_email_error(reason):
         g.email_error = reason
 
 
-def _explain_smtp_error(exc, account):
-    host, port = account.get("host"), account.get("port")
+def _explain_smtp_error(exc):
+    host, port = SMTP_HOST, SMTP_PORT
     if isinstance(exc, smtplib.SMTPAuthenticationError):
-        return (f"login ke {host} ditolak untuk akun {account.get('user')}. Cek app password "
+        return (f"login ke {host} ditolak untuk akun {SMTP_USER}. Cek app password "
                 "(16 huruf tanpa spasi), pastikan verifikasi 2 langkah aktif, dan akun "
                 "kampus/kantor tidak diblokir adminnya.")
     if isinstance(exc, socket.gaierror):
@@ -110,7 +68,7 @@ def _explain_smtp_error(exc, account):
     if isinstance(exc, (socket.timeout, TimeoutError, ConnectionRefusedError, OSError)) and not isinstance(exc, smtplib.SMTPException):
         return f"tidak bisa terhubung ke {host}:{port} ({exc}). Cek host, port, dan koneksi internet."
     if isinstance(exc, smtplib.SMTPSenderRefused):
-        return f"pengirim {account.get('from')} ditolak server. SMTP_FROM harus sama dengan akun yang login."
+        return f"pengirim {SMTP_FROM} ditolak server. SMTP_FROM harus sama dengan akun yang login."
     return f"{type(exc).__name__}: {str(exc)[:200]}"
 
 
@@ -125,21 +83,8 @@ def flash(message, category="message"):
     return _orig_flash(message, category)
 
 
-def get_group_email_addresses(division):
-    """Alamat email grup dari .env (mis. GROUP_EMAIL_MARKETING=marketing@perusahaan.com)."""
-    key = GROUP_EMAIL_ENV.get(division)
-    raw = os.getenv(key, "") if key else ""
-    return [a.strip() for a in raw.split(",") if a.strip()]
-
-
 def get_group_member_emails(division):
-    """Tujuan notifikasi untuk satu grup.
-    Jika alamat grup diisi di .env, notifikasi dikirim ke alamat grup itu saja
-    (semua anggota grup menerima lewat distribution list dari IT).
-    Jika belum diisi, fallback ke email tiap user yang terdaftar di grup tersebut."""
-    group_addresses = get_group_email_addresses(division)
-    if group_addresses:
-        return group_addresses
+    """Email masing-masing user (kolom users.email) pada satu divisi, tanpa duplikat."""
     db = get_db()
     rows = db.execute(
         "SELECT email FROM users WHERE divisi=? AND COALESCE(email,'') <> ''",
@@ -154,21 +99,19 @@ def get_group_member_emails(division):
 
 
 def send_email_notification(subject, body, recipient_divisions, attachment_path=None):
-    """Kirim email notifikasi ke grup tujuan.
-    Pengirim selalu satu akun sistem (SMTP_*); tulisan "From" memakai nama grup si pengirim
-    (mis. "Engineering"). Penerima = alamat grup dari IT (GROUP_EMAIL_* di .env); bila kosong,
-    fallback ke email semua user yang terdaftar di grup tersebut.
-    CC otomatis: (1) seluruh anggota grup si pengirim (NOTIFY_SENDER_GROUP_CC) dan
-    (2) Management (NOTIFY_MANAGEMENT_CC). Alamat yang sudah ada di To tidak diulang."""
+    """Kirim email notifikasi ke user di divisi tujuan.
+    Pengirim selalu satu akun sistem (SMTP_*); tulisan "From" memakai nama divisi si pengirim.
+    Penerima = email masing-masing user di divisi tujuan.
+    CC: (1) ENGINEERING_CC_EMAIL bila Engineering termasuk tujuan, dan
+    (2) user Management (NOTIFY_MANAGEMENT_CC). Alamat yang sudah ada di To tidak diulang."""
     if has_request_context():
         g.email_error = ""
     if not EMAIL_NOTIFICATIONS_ENABLED:
         _set_email_error("EMAIL_NOTIFICATIONS_ENABLED bernilai false di .env.")
         return False
     actor_group = session.get("divisi") if has_request_context() else None
-    account = get_smtp_account(None)  
-    if not account["host"] or not account["from"]:
-        _set_email_error(f"SMTP untuk {account['label']} belum lengkap (host atau alamat pengirim kosong) di .env.")
+    if not SMTP_HOST or not SMTP_FROM:
+        _set_email_error("SMTP akun sistem belum lengkap (host atau alamat pengirim kosong) di .env.")
         return False
     recipients = []
     empty_groups = []
@@ -179,32 +122,32 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
         for address in addresses:
             if address.lower() not in [r.lower() for r in recipients]:
                 recipients.append(address)
+    cc_engineering = "Engineer" in (recipient_divisions or [])
+    if not recipients and cc_engineering:
+        recipients.append(ENGINEERING_CC_EMAIL)
     if not recipients:
         _set_email_error(
-            f"belum ada anggota grup {', '.join(empty_groups) or 'tujuan'} yang emailnya terisi "
-            "(isi GROUP_EMAIL_* di .env, atau minta Admin menambahkan user di grup tersebut)."
+            f"belum ada user {', '.join(empty_groups) or 'tujuan'} yang emailnya terisi "
+            "(minta Admin mengisi email user di menu Users)."
         )
         return False
+    cc_candidates = [ENGINEERING_CC_EMAIL] if cc_engineering else []
+    if NOTIFY_MANAGEMENT_CC:
+        cc_candidates += get_group_member_emails("Management")
     taken = [r.lower() for r in recipients]
     cc = []
-    cc_sources = []
-    if NOTIFY_SENDER_GROUP_CC and actor_group in GROUP_EMAIL_ENV:
-        cc_sources.append(actor_group)  
-    if NOTIFY_MANAGEMENT_CC and "Management" not in cc_sources:
-        cc_sources.append("Management")
-    for division in cc_sources:
-        for address in get_group_member_emails(division):
-            if address.lower() not in taken:
-                cc.append(address)
-                taken.append(address.lower())
+    for address in cc_candidates:
+        if address.lower() not in taken:
+            cc.append(address)
+            taken.append(address.lower())
 
     sender_name = (
         GROUP_LABELS.get(actor_group, actor_group)
-        if actor_group in DIVISION_ENV_PREFIX else "Monitoring Progress RFQ"
+        if actor_group in DIVISIONS else "Monitoring Progress RFQ"
     )
     msg = EmailMessage()
     msg["Subject"] = subject
-    msg["From"] = formataddr((sender_name, account["from"]))
+    msg["From"] = formataddr((sender_name, SMTP_FROM))
     msg["To"] = ", ".join(recipients)
     if cc:
         msg["Cc"] = ", ".join(cc)
@@ -227,16 +170,16 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
             _set_email_error(f"gagal membaca lampiran: {exc}")
             return False
     try:
-        with smtplib.SMTP(account["host"], account["port"], timeout=15) as smtp:
-            if account["starttls"]:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+            if SMTP_STARTTLS:
                 smtp.starttls()
-            if account["user"] and account["password"]:
-                smtp.login(account["user"], account["password"])
+            if SMTP_USER and SMTP_PASSWORD:
+                smtp.login(SMTP_USER, SMTP_PASSWORD)
             smtp.send_message(msg, to_addrs=recipients + cc)
-        print(f"[EMAIL] Sent via {account['label']}: {subject} -> To: {recipients} Cc: {cc}")
+        print(f"[EMAIL] Sent: {subject} -> To: {recipients} Cc: {cc}")
         return True
     except Exception as exc:
-        _set_email_error(_explain_smtp_error(exc, account))
+        _set_email_error(_explain_smtp_error(exc))
         return False
 
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
@@ -2223,7 +2166,7 @@ Silakan cek menu Progress untuk melihat detail.
                 if email_sent:
                     flash("File Partlist berhasil diupload. Notifikasi email terkirim ke Marketing.", "success")
                 else:
-                    flash("File Partlist berhasil diupload, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                    flash("File Partlist berhasil diupload, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
                 return redirect(url_for("model_partlist_detail", model_partlist_id=model_partlist_id, month=request.args.get("month", "")))
 
         elif action in ("approve", "unapprove", "delete"):
@@ -2255,7 +2198,7 @@ Silakan cek menu Progress untuk melihat status terbaru.
                 flash(
                     "Status diubah ke Sudah Approval. Notifikasi email terkirim ke Marketing & Purchasing."
                     if email_sent else
-                    "Status diubah ke Sudah Approval, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.",
+                    "Status diubah ke Sudah Approval, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.",
                     "success" if email_sent else "warning",
                 )
             elif action == "unapprove":
@@ -2281,7 +2224,7 @@ Silakan cek menu Progress untuk melihat status terbaru.
                 flash(
                     "Status diubah ke Belum Approval. Notifikasi email terkirim ke Marketing."
                     if email_sent else
-                    "Status diubah ke Belum Approval, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.",
+                    "Status diubah ke Belum Approval, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.",
                     "success" if email_sent else "warning",
                 )
             else:
@@ -2351,7 +2294,7 @@ def redraw_detail(part_id):
             if email_sent:
                 flash("Kebutuhan Redraw berhasil disimpan. Notifikasi email terkirim ke Marketing.", "success")
             elif email_sent is False and current_divisi() == "Engineer":
-                flash("Kebutuhan Redraw berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                flash("Kebutuhan Redraw berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             else:
                 flash("Kebutuhan Redraw berhasil disimpan.", "success")
         elif action == "save_review" and can_edit("review"):
@@ -2365,7 +2308,7 @@ def redraw_detail(part_id):
             if email_sent:
                 flash("Kebutuhan Drawing Review berhasil disimpan. Notifikasi email terkirim ke Marketing.", "success")
             elif email_sent is False and current_divisi() == "Engineer":
-                flash("Kebutuhan Drawing Review berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                flash("Kebutuhan Drawing Review berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             else:
                 flash("Kebutuhan Drawing Review berhasil disimpan.", "success")
         elif action == "save_partlist" and can_edit("partlist"):
@@ -2380,7 +2323,7 @@ def redraw_detail(part_id):
             if email_sent:
                 flash("Kebutuhan Partlist berhasil disimpan. Notifikasi email terkirim ke Marketing.", "success")
             elif email_sent is False and current_divisi() == "Engineer":
-                flash("Kebutuhan Partlist berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                flash("Kebutuhan Partlist berhasil disimpan, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             else:
                 flash("Kebutuhan Partlist berhasil disimpan.", "success")
         elif action == "save_quick_note":
@@ -2433,7 +2376,7 @@ def redraw_detail(part_id):
                         email_sent = notify_file_submission(part, progress_type, original_name, approval_status == "Sudah Approval")
                     target_label = recipient_label(approval_status == "Sudah Approval")
                     if email_sent is False:
-                        flash(f"File '{original_name}' berhasil diupload ke {progress_type} ({approval_status}), tetapi email notifikasi GAGAL terkirim ke {target_label}. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                        flash(f"File '{original_name}' berhasil diupload ke {progress_type} ({approval_status}), tetapi email notifikasi GAGAL terkirim ke {target_label}. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
                     elif email_sent is True:
                         flash(f"File '{original_name}' berhasil diupload ke {progress_type} ({approval_status}). Notifikasi email terkirim ke {target_label}.", "success")
                     else:
@@ -2461,7 +2404,7 @@ def redraw_detail(part_id):
                     flash(
                         "File dipindahkan ke Sudah Approval. Notifikasi email terkirim ke Marketing & Purchasing."
                         if email_sent else
-                        "File dipindahkan ke Sudah Approval, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.",
+                        "File dipindahkan ke Sudah Approval, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.",
                         "success" if email_sent else "warning",
                     )
                 elif action == "unapprove_progress_file":
@@ -2475,7 +2418,7 @@ def redraw_detail(part_id):
                     flash(
                         "File dipindahkan ke Belum Approval. Notifikasi email terkirim ke Marketing."
                         if email_sent else
-                        "File dipindahkan ke Belum Approval, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.",
+                        "File dipindahkan ke Belum Approval, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.",
                         "success" if email_sent else "warning",
                     )
                 else:
@@ -2741,7 +2684,7 @@ def redraw_upload_page(part_id, progress_type):
                 if email_sent:
                     flash("File berhasil di-approve. Notifikasi email terkirim ke Marketing & Purchasing.", "success")
                 else:
-                    flash("File berhasil di-approve, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                    flash("File berhasil di-approve, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             elif action == "unapprove":
                 db.execute("UPDATE redraw_files SET approval_status='Belum Approval' WHERE id=?", (file_id,))
                 if progress_type in ("Finish Good", "Komponen", "Drawing Tooling", "Drawing Pipa"):
@@ -2764,7 +2707,7 @@ def redraw_upload_page(part_id, progress_type):
                 if email_sent:
                     flash("Approval file dibatalkan. Notifikasi email terkirim ke Marketing.", "success")
                 else:
-                    flash("Approval file dibatalkan, tetapi email notifikasi GAGAL terkirim. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                    flash("Approval file dibatalkan, tetapi email notifikasi GAGAL terkirim. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             else:
                 try:
                     os.remove(os.path.join(app.config["UPLOAD_FOLDER"], row["stored_filename"]))
@@ -2818,7 +2761,7 @@ def redraw_upload_page(part_id, progress_type):
             if email_sent is True:
                 flash(f"File {progress_type} berhasil diupload. Notifikasi email terkirim ke Marketing.", "success")
             elif email_sent is False:
-                flash(f"File {progress_type} berhasil diupload, tetapi email notifikasi GAGAL terkirim ke Marketing. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+                flash(f"File {progress_type} berhasil diupload, tetapi email notifikasi GAGAL terkirim ke Marketing. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
             else:
                 flash(f"File {progress_type} berhasil diupload.", "success")
             return redirect(url_for("redraw_upload_page", part_id=part_id, progress_type=progress_type, month=request.args.get("month", "")))
@@ -2907,7 +2850,7 @@ def part_decision(part_id):
         if email_sent:
             flash(f"{label}: No Go berhasil disimpan, proses selesai. Notifikasi email terkirim ke Engineering, Purchasing, dan Management.", "success")
         else:
-            flash(f"{label}: No Go berhasil disimpan, tetapi email notifikasi GAGAL terkirim ke Engineering, Purchasing, dan Management. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+            flash(f"{label}: No Go berhasil disimpan, tetapi email notifikasi GAGAL terkirim ke Engineering, Purchasing, dan Management. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
         return redirect(back)
 
     if action == "go":
@@ -2933,7 +2876,7 @@ def part_decision(part_id):
         if email_sent:
             flash(f"{label}: Go, due date {due_date} berhasil disimpan. Notifikasi email terkirim ke Engineering, Purchasing, dan Management.", "success")
         else:
-            flash(f"{label}: Go, due date {due_date} berhasil disimpan, tetapi email notifikasi GAGAL terkirim ke Engineering, Purchasing, dan Management. Cek email grup divisi di .env dan konfigurasi SMTP.", "warning")
+            flash(f"{label}: Go, due date {due_date} berhasil disimpan, tetapi email notifikasi GAGAL terkirim ke Engineering, Purchasing, dan Management. Cek email user di menu Users dan konfigurasi SMTP.", "warning")
         return redirect(back)
 
     flash("Aksi tidak dikenali.", "error")

@@ -1,0 +1,22 @@
+SECRET_KEY=
+
+FLASK_DEBUG=0
+FLASK_HOST=127.0.0.1
+PORT=5000
+
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_USER=root
+MYSQL_PASSWORD=
+MYSQL_DATABASE=monitoring progress RFQ
+
+EMAIL_NOTIFICATIONS_ENABLED=true
+
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_STARTTLS=true
+SMTP_USER=akun-sistem@perusahaan.com
+SMTP_PASSWORD=isi_app_password_16_huruf_tanpa_spasi
+SMTP_FROM=akun-sistem@perusahaan.com
+
+NOTIFY_MANAGEMENT_CC=true
