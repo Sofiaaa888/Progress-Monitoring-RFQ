@@ -725,7 +725,7 @@ def migrate(db):
         try:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
         except Error as exc:
-            if getattr(exc, "errno", None) != 1060:  # 1060 = kolom sudah ada (normal)
+            if getattr(exc, "errno", None) != 1060:  
                 print(f"[DB] GAGAL menambah kolom {table}.{col}: {exc}")
     if review_saved_is_new:
         try:
@@ -1233,7 +1233,7 @@ def login():
             "SELECT * FROM users WHERE username=?",
             (username,),
         ).fetchone()
-        if not user and "@" in username:  # login dengan email masing-masing
+        if not user and "@" in username:  
             user = db.execute(
                 "SELECT * FROM users WHERE LOWER(email)=LOWER(?)",
                 (username,),
