@@ -349,7 +349,7 @@ class MySQLCursorAdapter:
     def executemany(self, sql, seq_params):
         self.cursor.executemany(sql.replace("?", "%s"), seq_params)
         return self
-    def fetchone(self):
+    def fetchone (self):
         return self.cursor.fetchone()
     def fetchall(self):
         return self.cursor.fetchall()
@@ -368,7 +368,7 @@ class MySQLDB:
         cursor = self.connection.cursor(dictionary=True)
         cursor.execute(sql.replace("?", "%s"), params or ())
         return MySQLCursorAdapter(cursor)
-    def cursor(self):
+    def cursor(self): 
         return MySQLCursorAdapter(self.connection.cursor())
     def executescript(self, script):
         for statement in script.split(";"):
