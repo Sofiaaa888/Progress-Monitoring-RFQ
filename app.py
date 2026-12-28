@@ -6,6 +6,7 @@ from mysql.connector import Error
 from dotenv import load_dotenv
 import uuid
 import smtplib
+import ssl
 import socket
 from email.message import EmailMessage
 from email.utils import formataddr
@@ -60,11 +61,11 @@ def _set_email_error(reason):
 def _explain_smtp_error(exc):
     host, port = SMTP_HOST, SMTP_PORT
     if isinstance(exc, smtplib.SMTPAuthenticationError):
-        return (f"login ke {host} ditolak untuk akun {SMTP_USER}. Cek app password "
-                "(16 huruf tanpa spasi), pastikan verifikasi 2 langkah aktif, dan akun "
-                "kampus/kantor tidak diblokir adminnya.")
+        return f"login ke {host} ditolak untuk akun {SMTP_USER}. Cek SMTP_USER dan SMTP_PASSWORD di .env."
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return f"sertifikat SSL {host} tidak valid ({exc.verify_message}). Laporkan ke IT."
     if isinstance(exc, socket.gaierror):
-        return f"host SMTP '{host}' tidak ditemukan. Cek SMTP_HOST di .env (Gmail: smtp.gmail.com)."
+        return f"host SMTP '{host}' tidak ditemukan. Cek SMTP_HOST di .env."
     if isinstance(exc, (socket.timeout, TimeoutError, ConnectionRefusedError, OSError)) and not isinstance(exc, smtplib.SMTPException):
         return f"tidak bisa terhubung ke {host}:{port} ({exc}). Cek host, port, dan koneksi internet."
     if isinstance(exc, smtplib.SMTPSenderRefused):
@@ -171,11 +172,16 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
             _set_email_error(f"gagal membaca lampiran: {exc}")
             return False
     try:
+        context = ssl.create_default_context()
         # Port 465 = SSL langsung; port lain (587) = SMTP biasa + STARTTLS
-        smtp_class = smtplib.SMTP_SSL if SMTP_PORT == 465 else smtplib.SMTP
-        with smtp_class(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
-            if SMTP_STARTTLS and SMTP_PORT != 465:
-                smtp.starttls()
+        if SMTP_PORT == 465:
+            smtp_connection = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=context)
+        else:
+            smtp_connection = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+
+        with smtp_connection as smtp:
+            if SMTP_PORT != 465 and SMTP_STARTTLS:
+                smtp.starttls(context=context)
             if SMTP_USER and SMTP_PASSWORD:
                 smtp.login(SMTP_USER, SMTP_PASSWORD)
             smtp.send_message(msg, to_addrs=recipients + cc)
