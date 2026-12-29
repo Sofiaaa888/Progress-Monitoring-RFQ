@@ -40,7 +40,7 @@ SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
 SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() == "true"
 EMAIL_NOTIFICATIONS_ENABLED = os.getenv("EMAIL_NOTIFICATIONS_ENABLED", "true").lower() == "true"
 NOTIFY_MANAGEMENT_CC = os.getenv("NOTIFY_MANAGEMENT_CC", "true").lower() == "true"
-ENGINEERING_CC_EMAIL = "engineering.sanoh@group.com"
+ENGINEERING_CC_EMAIL = "engineering@sanoh.co.id"
 GROUP_LABELS = {
     "Marketing": "Marketing",
     "Engineer": "Engineering",
@@ -173,7 +173,6 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
             return False
     try:
         context = ssl.create_default_context()
-        # Port 465 = SSL langsung; port lain (587) = SMTP biasa + STARTTLS
         if SMTP_PORT == 465:
             smtp_connection = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=15, context=context)
         else:
