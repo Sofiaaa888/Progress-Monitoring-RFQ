@@ -8,9 +8,11 @@ import uuid
 import smtplib
 import ssl
 import socket
+import threading
+import time
 from email.message import EmailMessage
 from email.utils import formataddr
-from datetime import datetime
+from datetime import datetime, timedelta, time as dtime
 from functools import wraps
 from flask import (Flask, render_template, render_template_string, request, redirect, url_for,
                     session, flash, jsonify, g, send_from_directory,
@@ -40,7 +42,12 @@ SMTP_FROM = os.getenv("SMTP_FROM", "") or SMTP_USER
 SMTP_STARTTLS = os.getenv("SMTP_STARTTLS", "true").lower() == "true"
 EMAIL_NOTIFICATIONS_ENABLED = os.getenv("EMAIL_NOTIFICATIONS_ENABLED", "true").lower() == "true"
 NOTIFY_MANAGEMENT_CC = os.getenv("NOTIFY_MANAGEMENT_CC", "true").lower() == "true"
-ENGINEERING_CC_EMAIL = "engineering@sanoh.co.id"
+ENGINEERING_CC_EMAIL = os.getenv("EMAIL_ENGINEER", "").strip() or "engineering@sanoh.co.id"
+WORK_START = dtime(7, 0)
+WORK_END = dtime(16, 0)
+FRIDAY_END = dtime(16, 30)
+HOLIDAYS = {d.strip() for d in os.getenv("HOLIDAYS", "").split(",") if d.strip()}
+app.jinja_env.globals["holidays"] = sorted(HOLIDAYS)
 GROUP_LABELS = {
     "Marketing": "Marketing",
     "Engineer": "Engineering",
@@ -85,7 +92,10 @@ def flash(message, category="message"):
 
 
 def get_group_member_emails(division):
-    """Email masing-masing user (kolom users.email) pada satu divisi, tanpa duplikat."""
+    """Alamat grup dari .env. Jika kosong, pakai email tiap user di divisi itu."""
+    group_email = os.getenv(f"EMAIL_{division.upper()}", "").strip()
+    if group_email:
+        return [group_email]
     db = get_db()
     rows = db.execute(
         "SELECT email FROM users WHERE divisi=? AND COALESCE(email,'') <> ''",
@@ -99,7 +109,7 @@ def get_group_member_emails(division):
     return emails
 
 
-def send_email_notification(subject, body, recipient_divisions, attachment_path=None):
+def send_email_notification(subject, body, recipient_divisions, attachment_path=None, cc_management=True):
     """Kirim email notifikasi ke user di divisi tujuan.
     Pengirim selalu satu akun sistem (SMTP_*); tulisan "From" memakai nama divisi si pengirim.
     Penerima = email masing-masing user di divisi tujuan.
@@ -133,7 +143,7 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
         )
         return False
     cc_candidates = [ENGINEERING_CC_EMAIL] if cc_engineering else []
-    if NOTIFY_MANAGEMENT_CC:
+    if NOTIFY_MANAGEMENT_CC and cc_management:
         cc_candidates += get_group_member_emails("Management")
     taken = [r.lower() for r in recipients]
     cc = []
@@ -148,7 +158,7 @@ def send_email_notification(subject, body, recipient_divisions, attachment_path=
         if actor_group in DIVISIONS else "Monitoring Progress RFQ"
     )
     msg = EmailMessage()
-    msg["Subject"] = subject
+    msg["Subject"] = subject    
     msg["From"] = formataddr((sender_name, SMTP_FROM))
     msg["To"] = ", ".join(recipients)
     if cc:
@@ -303,10 +313,96 @@ def determine_rfq_condition(selected_items):
 
     return None, None 
 def calculate_due_date_from_hours(start_dt, hours):
+    """Due date dihitung hanya dari jam kerja (Senin-Kamis 07:00-16:00, Jumat 07:00-16:30)."""
     if hours is None:
         return ""
-    from datetime import timedelta
-    return (start_dt + timedelta(hours=hours)).date().isoformat()
+    remaining = timedelta(hours=hours)
+    current = start_dt
+    while True:
+        day = current.date()
+        if is_workday(day):
+            start = datetime.combine(day, WORK_START)
+            end = datetime.combine(day, FRIDAY_END if day.weekday() == 4 else WORK_END)
+            current = max(current, start)
+            if current < end:
+                if remaining <= end - current:
+                    return day.isoformat()
+                remaining -= end - current
+        current = datetime.combine(day + timedelta(days=1), WORK_START)
+
+
+def is_workday(day):
+    return day.weekday() < 5 and day.isoformat() not in HOLIDAYS
+
+
+def workdays_until(today, due):
+    """Jumlah hari kerja setelah hari ini sampai due date."""
+    days = 0
+    while today < due:
+        today += timedelta(days=1)
+        if is_workday(today):
+            days += 1
+    return days
+
+
+def send_due_reminders():
+    """Kirim reminder H-2 dan H-1 (hari kerja) ke Engineering, sekali per part per due date."""
+    now = datetime.now()
+    today = now.date()
+    if not is_workday(today) or now.time() < WORK_START:
+        return
+    db = get_db()
+    db.execute("""CREATE TABLE IF NOT EXISTS due_reminders (
+        part_id INTEGER NOT NULL, due_date VARCHAR(10) NOT NULL, days_left INTEGER NOT NULL,
+        PRIMARY KEY (part_id, due_date, days_left))""")
+    rows = db.execute(
+        """SELECT DISTINCT p.id, p.model_name, p.part_no, p.due_date FROM parts p
+           LEFT JOIN model_partlists mp
+             ON mp.customer_id=p.customer_id AND mp.model_name=p.model_name
+            AND mp.category=p.category AND mp.year=p.year
+           WHERE COALESCE(p.due_date, '') <> '' AND p.due_date > ?
+             AND (p.redraw_status <> 'Close' OR p.review_status <> 'Close'
+                  OR COALESCE(mp.partlist_status,'Open') <> 'Close')""",
+        (today.isoformat(),),
+    ).fetchall()
+    for part in rows:
+        try:
+            due = datetime.strptime(str(part["due_date"]), "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        days_left = workdays_until(today, due)
+        if days_left not in (1, 2):
+            continue
+        key = (part["id"], due.isoformat(), days_left)
+        # Dicatat dulu supaya tidak terkirim dobel
+        claimed = db.execute(
+            "INSERT IGNORE INTO due_reminders (part_id, due_date, days_left) VALUES (?,?,?)", key
+        ).rowcount
+        db.commit()
+        if not claimed:
+            continue
+        sent = send_email_notification(
+            f"[Monitoring RFQ] Reminder H-{days_left} - {part['model_name']} {part['part_no']}",
+            f"Pekerjaan berikut belum Close dan mendekati due date.\n\n"
+            f"Model : {part['model_name']}\nPartnumber : {part['part_no']}\n"
+            f"Due Date : {due.isoformat()} ({days_left} hari kerja lagi)\n",
+            ["Engineer"], cc_management=False,
+        )
+        if not sent:
+            db.execute("DELETE FROM due_reminders WHERE part_id=? AND due_date=? AND days_left=?", key)
+            db.commit()
+
+
+def reminder_loop():
+    while True:
+        try:
+            with app.app_context():
+                send_due_reminders()
+        except Exception as exc:
+            print(f"[REMINDER] Gagal: {exc}")
+        time.sleep(600)
+
+
 def allowed_file(filename):
     return "." in filename and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
 
@@ -355,7 +451,7 @@ class MySQLCursorAdapter:
         return self
     def executemany(self, sql, seq_params):
         self.cursor.executemany(sql.replace("?", "%s"), seq_params)
-        return self
+        return self 
     def fetchone (self):
         return self.cursor.fetchone()
     def fetchall(self):
@@ -3175,6 +3271,7 @@ def run_startup_migrations():
 
 
 run_startup_migrations()
+threading.Thread(target=reminder_loop, daemon=True).start()
 
 
 if __name__ == "__main__":

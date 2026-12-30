@@ -228,6 +228,27 @@
     return `${d}-${m}-${y}`;
   }
 
+  /* Sama dengan calculate_due_date_from_hours di app.py */
+  function workingDue(start, hours) {
+    const holidays = {{ holidays | tojson }};
+    let current = new Date(start);
+    let remaining = hours * 3600000;
+    while (true) {
+      const day = current.getDay();
+      if (day !== 0 && day !== 6 && !holidays.includes(formatDate(current).split('-').reverse().join('-'))) {
+        const open = new Date(current); open.setHours(7, 0, 0, 0);
+        const close = new Date(current); close.setHours(16, day === 5 ? 30 : 0, 0, 0);
+        if (current < open) current = open;
+        if (current < close) {
+          if (remaining <= close - current) return current;
+          remaining -= close - current;
+        }
+      }
+      current.setDate(current.getDate() + 1);
+      current.setHours(7, 0, 0, 0);
+    }
+  }
+
   /* Tombol Kirim File hanya aktif jika checklist sesuai salah satu kondisi A-G. */
   function setSubmitState(ok, reason) {
     if (!submitBtn) return;
@@ -278,10 +299,9 @@ const match = schedule.find(row => {
       noteEl.textContent = 'Kondisi ' + match.condition + ' tidak memiliki durasi tetap pada standar. Due Date ditentukan berdasarkan discussion & judgement Management.';
     } else {
       hoursEl.textContent = match.hours + ' jam';
-      const due = new Date();
-      due.setHours(due.getHours() + match.hours);
+      const due = workingDue(new Date(), match.hours);
       dueEl.textContent = formatDate(due);
-      noteEl.textContent = 'Due Date dihitung otomatis dari waktu pengiriman + ' + match.hours + ' jam sesuai standard pengerjaan per 1 item.';
+      noteEl.textContent = 'Due Date dihitung otomatis dari waktu pengiriman + ' + match.hours + ' jam kerja sesuai standard pengerjaan per 1 item.';
     }
     noteEl.classList.add('is-valid');
     setSubmitState(true);
